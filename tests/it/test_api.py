@@ -1,498 +1,185 @@
-"""API tests"""
+"""Tests for the Wiener Netze Smart Meter API layer (re-exports and normalization)."""
+from datetime import datetime, timezone
+
 import pytest
-import time
-import logging
-from copy import deepcopy
-from requests_mock import Mocker
-import datetime as dt
-from dateutil.relativedelta import relativedelta
 
-from it import (
-    expect_login,
-    expect_verbrauch,
-    smartmeter,
-    expect_zaehlpunkte,
-    verbrauch_raw_response,
+from it import (  # noqa: E402
+    ZAEHLPUNKT,
+    ZAEHLWERK_CONSUMPTION,
+    ZAEHLWERK_METER_READING,
+    messwerte_response,
+    messwerte_value,
     zaehlpunkt,
-    zaehlpunkt_feeding,
-    enabled,
-    disabled,
-    mock_login_page,
-    mock_authenticate,
-    PASSWORD,
-    USERNAME,
-    mock_token,
-    mock_get_api_key,
-    expect_history, expect_bewegungsdaten, zaehlpunkt_response, expect_contracts,
+    zaehlpunkte_response,
 )
-from wnsm.api.errors import SmartmeterConnectionError, SmartmeterLoginError, SmartmeterQueryError
-import wnsm.api.constants as const
-
-COUNT = 10
-
-logger = logging.getLogger(__name__)
-
-@pytest.mark.usefixtures("requests_mock")
-def test_successful_login(requests_mock: Mocker):
-    expect_login(requests_mock)
-
-    smartmeter().login()
-    assert True
-
-
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_login_page_load(requests_mock):
-    mock_login_page(requests_mock, 404)
-    with pytest.raises(SmartmeterConnectionError) as exc_info:
-        smartmeter().login()
-    assert 'Could not load login page. Error: ' in str(exc_info.value)
+from wnsmapi.api import (  # noqa: E402
+    WNAPIClient,
+    WNAPIAuthenticationError,
+    WNAPIError,
+    WNAPIRequestError,
+)
+from wnsmapi.api.constants import (  # noqa: E402
+    VALID_OBIS_CODES,
+    ValueType,
+)
+from wnsmapi.utils import (  # noqa: E402
+    extract_zaehlpunkte,
+    latest_value,
+    pick_zaehlwerk,
+    unit_factor,
+)
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_connection_timeout_while_login_page_load(requests_mock):
-    mock_login_page(requests_mock, None)
-    with pytest.raises(SmartmeterConnectionError) as exc_info:
-        smartmeter().login()
-    assert 'Could not load login page' in str(exc_info.value)
+def test_api_reexports_the_official_client_and_its_errors():
+    assert WNAPIAuthenticationError in WNAPIError.__subclasses__()
+    assert WNAPIRequestError in WNAPIError.__subclasses__()
+    with pytest.raises(WNAPIError):
+        raise WNAPIAuthenticationError("unauthorized")
+    # The client must be constructable from the credentials the config flow stores
+    client = WNAPIClient(
+        client_id="id", client_secret="secret", api_key="key",
+        max_retries=1, retry_delay=0, timeout=1,
+    )
+    assert callable(client.get_anlagendaten)
+    assert callable(client.get_quarter_hour_values)
+    assert callable(client.get_daily_values)
+    assert callable(client.get_meter_readings)
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_connection_timeout(requests_mock):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD, status=None)
-    with pytest.raises(SmartmeterConnectionError) as exc_info:
-        smartmeter().login()
-    assert 'Could not login with credentials' in str(exc_info.value)
+@pytest.mark.parametrize(("label", "expected"), [
+    pytest.param("QUARTER_HOUR", ValueType.QUARTER_HOUR, id="quarter_hour"),
+    pytest.param("quarter_hour", ValueType.QUARTER_HOUR, id="lower case"),
+    pytest.param("quarter-hour", ValueType.QUARTER_HOUR, id="hyphen"),
+    pytest.param("DAY", ValueType.DAY, id="day"),
+    pytest.param("METER_READ", ValueType.METER_READ, id="meter reading"),
+])
+def test_value_type_from_str(label, expected):
+    assert ValueType.from_str(label) is expected
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_credentials_login(requests_mock):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, "WrongPassword", status=403)
-    with pytest.raises(SmartmeterLoginError) as exc_info:
-        smartmeter(username=USERNAME, password="WrongPassword").login()
-    assert 'Login failed. Check username/password.' in str(exc_info.value)
+@pytest.mark.parametrize("label", ["WEEK", "hour", None])
+def test_value_type_from_str_rejects_unknown_labels(label):
+    with pytest.raises(NotImplementedError):
+        ValueType.from_str(label)
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_non_bearer_token(requests_mock):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD)
-    mock_token(requests_mock, token_type="IAmNotABearerToken")
-    with pytest.raises(SmartmeterLoginError) as exc_info:
-        smartmeter(username=USERNAME, password=PASSWORD).login()
-    assert 'Bearer token required' in str(exc_info.value)
+def test_valid_obis_codes_contains_meter_reading_and_measured_values():
+    assert ZAEHLWERK_CONSUMPTION in VALID_OBIS_CODES
+    assert ZAEHLWERK_METER_READING in VALID_OBIS_CODES
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_redirect_when_location_header_does_not_bear_code(requests_mock):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD, status=404)
-    with pytest.raises(SmartmeterLoginError) as exc_info:
-        smartmeter().login()
-    assert "Login failed. Could not extract 'code' from 'Location'" in str(exc_info.value)
+def test_extract_zaehlpunkte_wraps_the_list_of_the_response():
+    assert extract_zaehlpunkte(zaehlpunkte_response()) == [zaehlpunkt()]
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_connection_timeout_while_retrieving_access_token(requests_mock):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD)
-    mock_token(requests_mock, status=None)
-    with pytest.raises(SmartmeterConnectionError) as exc_info:
-        smartmeter().login()
-    assert 'Could not obtain access token' == str(exc_info.value)
+def test_extract_zaehlpunkte_accepts_a_bare_list():
+    assert extract_zaehlpunkte([zaehlpunkt("AT1"), zaehlpunkt("AT2")]) == [
+        {**zaehlpunkt("AT1"), "zaehlpunktnummer": "AT1"},
+        {**zaehlpunkt("AT2"), "zaehlpunktnummer": "AT2"},
+    ]
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_empty_response_while_retrieving_access_token(requests_mock):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD)
-    mock_token(requests_mock, status=404)
-    with pytest.raises(SmartmeterConnectionError) as exc_info:
-        smartmeter().login()
-    assert 'Could not obtain access token: ' in str(exc_info.value)
+def test_extract_zaehlpunkte_accepts_a_single_zaehlpunkt_detail():
+    assert extract_zaehlpunkte(zaehlpunkt("AT1")) == [{**zaehlpunkt("AT1"), "zaehlpunktnummer": "AT1"}]
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_connection_timeout_while_get_config_on_get_api_key(requests_mock):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD)
-    mock_token(requests_mock)
-    mock_get_api_key(requests_mock, get_config_status=None)
-    with pytest.raises(SmartmeterConnectionError) as exc_info:
-        smartmeter().login()
-    assert 'Could not obtain API key' == str(exc_info.value)
-
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_b2c_api_key_missing(requests_mock):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD)
-    mock_token(requests_mock)
-    mock_get_api_key(requests_mock, include_b2c_key = False)
-    with pytest.raises(SmartmeterConnectionError) as exc_info:
-        smartmeter().login()
-    assert 'b2cApiKey not found in response!' == str(exc_info.value)
-
-@pytest.mark.usefixtures("requests_mock")
-def test_unsuccessful_login_failing_on_b2b_api_key_missing(requests_mock):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD)
-    mock_token(requests_mock)
-    mock_get_api_key(requests_mock, include_b2b_key = False)
-    with pytest.raises(SmartmeterConnectionError) as exc_info:
-        smartmeter().login()
-    assert 'b2bApiKey not found in response!' == str(exc_info.value)
-
-@pytest.mark.usefixtures("requests_mock")
-def test_warning_b2c_api_key_change(requests_mock,caplog):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD)
-    mock_token(requests_mock)
-    mock_get_api_key(requests_mock, same_b2c_url = False)
-    smartmeter().login()
-    assert const.API_URL == "https://api.wstw.at/gateway/WN_SMART_METER_PORTAL_API_B2C/2.0"
-    assert 'The b2cApiUrl has changed' in caplog.text
-    
-@pytest.mark.usefixtures("requests_mock")
-def test_warning_b2b_api_key_change(requests_mock,caplog):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD)
-    mock_token(requests_mock)
-    mock_get_api_key(requests_mock, same_b2b_url = False)
-    smartmeter().login()
-    assert const.API_URL_B2B == "https://api.wstw.at/gateway/WN_SMART_METER_PORTAL_API_B2B/2.0"
-    assert 'The b2bApiUrl has changed' in caplog.text
-
-@pytest.mark.usefixtures("requests_mock")
-def test_access_key_expired(requests_mock):
-    mock_login_page(requests_mock)
-    mock_authenticate(requests_mock, USERNAME, PASSWORD)
-    mock_token(requests_mock, expires=1)
-    mock_get_api_key(requests_mock)
-    sm = smartmeter(username=USERNAME, password=PASSWORD).login()
-    time.sleep(2)
-    with pytest.raises(SmartmeterConnectionError) as exc_info:
-        sm._access_valid_or_raise()
-    assert 'Access Token is not valid anymore' in str(exc_info.value)
+def test_extract_zaehlpunkte_canonicalizes_alternative_keys():
+    assert extract_zaehlpunkte({"zaehlpunkte": [{"zaehlpunkt": "AT1"}, {"id": "AT2"}]}) == [
+        {"zaehlpunkt": "AT1", "zaehlpunktnummer": "AT1"},
+        {"id": "AT2", "zaehlpunktnummer": "AT2"},
+    ]
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_zaehlpunkte(requests_mock: Mocker):
-    expect_login(requests_mock)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt()), disabled(zaehlpunkt())])
-
-    zps = smartmeter().login().zaehlpunkte()
-    assert 2 == len(zps[0]['zaehlpunkte'])
-    assert zps[0]['zaehlpunkte'][0]['isActive']
-    assert not zps[0]['zaehlpunkte'][1]['isActive']
+def test_extract_zaehlpunkte_flattens_contracts():
+    """Zaehlpunkte may be nested within the contracts of a user profile."""
+    assert extract_zaehlpunkte(
+        {"contracts": [{"zaehlpunkte": [zaehlpunkt("AT1")]}]}
+    ) == [{**zaehlpunkt("AT1"), "zaehlpunktnummer": "AT1"}]
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_history(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    hist = smartmeter().login().historical_data()
-    assert 1 == len(hist['messwerte'])
-    assert 'WH' == hist['einheit']
-    assert '1-1:1.8.0' == hist['obisCode']
- 
-@pytest.mark.usefixtures("requests_mock")
-def test_history_with_zp(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    hist = smartmeter().login().historical_data(zp)
-    assert 1 == len(hist['messwerte'])
-    assert 'WH' == hist['einheit']
-    assert '1-1:1.8.0' == hist['obisCode']
-    
-@pytest.mark.usefixtures("requests_mock")
-def test_history_wrong_zp(requests_mock: Mocker, caplog):
-    caplog.set_level(logging.DEBUG)
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp, wrong_zp = True)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    with pytest.raises(SmartmeterQueryError) as exc_info:
-        smartmeter().login().historical_data()
-    assert 'Returned data: ' in caplog.text
-    assert 'Returned data does not match given zaehlpunkt!' == str(exc_info.value)
-    
-@pytest.mark.usefixtures("requests_mock")
-def test_history_invalid_obis_code(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp, all_invalid_obis = True)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    with pytest.raises(SmartmeterQueryError) as exc_info:
-        smartmeter().login().historical_data()
-    assert "No valid OBIS code found. OBIS codes in data: ['9-9:9.9.9']" == str(exc_info.value)
-
-@pytest.mark.usefixtures("requests_mock")
-def test_history_multiple_zaehlwerke_one_valid(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp, zaehlwerk_amount = 3)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    hist = smartmeter().login().historical_data()
-    assert 1 == len(hist['messwerte'])
-    assert 'WH' == hist['einheit']
-    assert '1-1:1.8.0' == hist['obisCode']
-    
-@pytest.mark.usefixtures("requests_mock")
-def test_history_multiple_zaehlwerke_all_valid(requests_mock: Mocker, caplog):
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp, zaehlwerk_amount = 3, all_valid_obis = True)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    hist = smartmeter().login().historical_data()
-    assert 1 == len(hist['messwerte'])
-    assert 'WH' == hist['einheit']
-    assert '1-1:1.8.0' == hist['obisCode']
-    assert "Multiple valid OBIS codes found: ['1-1:1.8.0', '1-1:1.9.0', '1-1:2.8.0']. Using the first one." in caplog.text
-
-@pytest.mark.usefixtures("requests_mock")
-def test_history_multiple_zaehlwerke_all_invalid(requests_mock: Mocker, caplog):
-    caplog.set_level(logging.DEBUG)
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp, zaehlwerk_amount = 3, all_invalid_obis = True)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    with pytest.raises(SmartmeterQueryError) as exc_info:
-        smartmeter().login().historical_data()
-    assert 'Returned zaehlwerke: ' in caplog.text
-    assert "No valid OBIS code found. OBIS codes in data: ['9-9:9.9.9', '9-9:9.9.9', '9-9:9.9.9']" == str(exc_info.value)
-    
-@pytest.mark.usefixtures("requests_mock")
-def test_history_empty_messwerte(requests_mock: Mocker, caplog):
-    caplog.set_level(logging.DEBUG)
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp, empty_messwerte = True)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    hist=smartmeter().login().historical_data()
-    assert 0 == len(hist['messwerte'])
-    assert 'WH' == hist['einheit']
-    assert '1-1:1.8.0' == hist['obisCode']
-    assert "Valid OBIS code '1-1:1.8.0' has empty or missing messwerte." in caplog.text
-
-@pytest.mark.usefixtures("requests_mock")
-def test_history_no_zaehlwerke(requests_mock: Mocker, caplog):
-    caplog.set_level(logging.DEBUG)
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp, no_zaehlwerke = True)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    with pytest.raises(SmartmeterQueryError) as exc_info:
-        smartmeter().login().historical_data()
-    assert 'Returned data: ' in caplog.text
-    assert 'Returned data does not contain any zaehlwerke or is empty.' == str(exc_info.value)
-
-@pytest.mark.usefixtures("requests_mock")
-def test_history_empty_zaehlwerke(requests_mock: Mocker, caplog):
-    caplog.set_level(logging.DEBUG)
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp, empty_zaehlwerke = True)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    with pytest.raises(SmartmeterQueryError) as exc_info:
-        smartmeter().login().historical_data()
-    assert 'Returned data: ' in caplog.text
-    assert 'Returned data does not contain any zaehlwerke or is empty.' == str(exc_info.value)
-    
-@pytest.mark.usefixtures("requests_mock")
-def test_history_no_obis_code(requests_mock: Mocker, caplog):
-    caplog.set_level(logging.DEBUG)
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    zp = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    customer_id = z["geschaeftspartner"]
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, zp, no_obis_code = True)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    with pytest.raises(SmartmeterQueryError) as exc_info:
-        smartmeter().login().historical_data()
-    assert 'Returned zaehlwerke: ' in caplog.text
-    assert 'No OBIS codes found in the provided data.' == str(exc_info.value)
-
-@pytest.mark.usefixtures("requests_mock")
-def test_bewegungsdaten_quarterly_hour_consuming(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    dateFrom = dt.datetime(2023, 4, 21, 00, 00, 00, 0)
-    dateTo = dt.datetime(2023, 5, 1, 23, 59, 59, 999999)
-    zpn = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    expect_login(requests_mock)
-    expect_bewegungsdaten(requests_mock, z["geschaeftspartner"], zpn, dateFrom, dateTo, const.ValueType.QUARTER_HOUR, values_count=COUNT)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-
-    hist = smartmeter().login().bewegungsdaten(None, dateFrom, dateTo)
-
-    assert 10 == len(hist['values'])
-
-@pytest.mark.usefixtures("requests_mock")
-def test_bewegungsdaten_daily_consuming(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    dateFrom = dt.datetime(2023, 4, 21, 00, 00, 00, 0)
-    dateTo = dt.datetime(2023, 5, 1, 23, 59, 59, 999999)
-    zpn = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    expect_login(requests_mock)
-    expect_bewegungsdaten(requests_mock, z["geschaeftspartner"], zpn, dateFrom, dateTo, const.ValueType.DAY, values_count=COUNT)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-
-    hist = smartmeter().login().bewegungsdaten(None, dateFrom, dateTo, const.ValueType.DAY)
-
-    assert 10 == len(hist['values'])
-  
-@pytest.mark.usefixtures("requests_mock")
-def test_bewegungsdaten_quarterly_hour_feeding(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt_feeding())])[0]
-    dateFrom = dt.datetime(2023, 4, 21, 00, 00, 00, 0)
-    dateTo = dt.datetime(2023, 5, 1, 23, 59, 59, 999999)
-    zpn = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    expect_login(requests_mock)
-    expect_bewegungsdaten(requests_mock, z["geschaeftspartner"], zpn, dateFrom, dateTo, const.ValueType.QUARTER_HOUR, const.AnlagenType.FEEDING, values_count=COUNT)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt_feeding())])
-
-    hist = smartmeter().login().bewegungsdaten(None, dateFrom, dateTo)
-
-    assert 10 == len(hist['values'])
-    
-@pytest.mark.usefixtures("requests_mock")
-def test_bewegungsdaten_daily_feeding(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt_feeding())])[0]
-    dateFrom = dt.datetime(2023, 4, 21, 00, 00, 00, 0)
-    dateTo = dt.datetime(2023, 5, 1, 23, 59, 59, 999999)
-    zpn = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    expect_login(requests_mock)
-    expect_bewegungsdaten(requests_mock, z["geschaeftspartner"], zpn, dateFrom, dateTo, const.ValueType.DAY, const.AnlagenType.FEEDING, values_count=COUNT)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt_feeding())])
-
-    hist = smartmeter().login().bewegungsdaten(None, dateFrom, dateTo, const.ValueType.DAY)
-
-    assert 10 == len(hist['values'])
-    
-@pytest.mark.usefixtures("requests_mock")
-def test_bewegungsdaten_no_dates_given(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    dateTo = dt.date.today()
-    dateFrom = dateTo - relativedelta(years=3)
-    zpn = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    expect_login(requests_mock)
-    expect_bewegungsdaten(requests_mock, z["geschaeftspartner"], zpn, dateFrom, dateTo, values_count=COUNT)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-
-    hist = smartmeter().login().bewegungsdaten()
-
-    assert 10 == len(hist['values'])
-    
-@pytest.mark.usefixtures("requests_mock")
-def test_bewegungsdaten_wrong_zp(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    dateFrom = dt.datetime(2023, 4, 21, 00, 00, 00, 0)
-    dateTo = dt.datetime(2023, 5, 1, 23, 59, 59, 999999)
-    zpn = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    expect_login(requests_mock)
-    expect_bewegungsdaten(requests_mock, z["geschaeftspartner"], zpn, dateFrom, dateTo, wrong_zp = True, values_count=COUNT)
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    with pytest.raises(SmartmeterQueryError) as exc_info:
-        smartmeter().login().bewegungsdaten(None, dateFrom, dateTo)
-    assert 'Returned data does not match given zaehlpunkt!' == str(exc_info.value)
+def test_extract_zaehlpunkte_ignores_entries_without_meter_number():
+    assert extract_zaehlpunkte({"zaehlpunkte": [{"isActive": True}, "garbage"]}) == []
+    assert extract_zaehlpunkte(None) == []
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_bewegungsdaten_unexpected_response_format(requests_mock: Mocker):
-    z = zaehlpunkt_response([enabled(zaehlpunkt())])[0]
-    dateFrom = dt.datetime(2023, 4, 21, 00, 00, 00, 0)
-    dateTo = dt.datetime(2023, 5, 1, 23, 59, 59, 999999)
-    zpn = z["zaehlpunkte"][0]['zaehlpunktnummer']
-    expect_login(requests_mock)
-    expect_bewegungsdaten(requests_mock, z["geschaeftspartner"], zpn, dateFrom, dateTo, json_response={"Exception": "temporary backend error"})
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    with pytest.raises(SmartmeterQueryError) as exc_info:
-        smartmeter().login().bewegungsdaten(None, dateFrom, dateTo)
-    assert 'Cannot access bewegungsdaten: temporary backend error' == str(exc_info.value)
-
-
-@pytest.mark.usefixtures("requests_mock")
-def test_verbrauch_raw(requests_mock: Mocker):
-
-    dateFrom = dt.datetime(2023, 4, 21, 22, 00, 00)
-    zp = "AT000000001234567890"
-    customer_id = "123456789"
-    valid_verbrauch_raw_response = verbrauch_raw_response()
-    expect_login(requests_mock)
-    expect_history(requests_mock, customer_id, enabled(zaehlpunkt())['zaehlpunktnummer'])
-    expect_zaehlpunkte(requests_mock, [enabled(zaehlpunkt())])
-    expect_verbrauch(requests_mock, customer_id, zp, dateFrom, valid_verbrauch_raw_response)
-
-    verbrauch = smartmeter().login().verbrauch(customer_id, zp, dateFrom)
-
-    assert 7 == len(verbrauch['values'])
-
-
-def _contract(customer_id: str, zp: dict):
-    return {
-        "bezeichnung": f"Margit Musterfrau, Kundennummer {customer_id}",
-        "geschaeftspartner": customer_id,
-        "zaehlpunkte": [zp],
+def test_pick_zaehlwerk_prefers_a_supported_obis_code():
+    response = messwerte_response(values=[messwerte_value(datetime(2024, 1, 1, tzinfo=timezone.utc), 1000)])
+    assert pick_zaehlwerk(response, ZAEHLPUNKT) == {
+        "zaehlpunkt": ZAEHLPUNKT,
+        "obisCode": ZAEHLWERK_CONSUMPTION,
+        "unitOfMeasurement": "WH",
+        "messwerte": response["zaehlwerke"][0]["messwerte"],
     }
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_get_zaehlpunkt_prefers_active_contract(requests_mock: Mocker):
-    """
-    The same zaehlpunkt can appear under several contracts, e.g. after a move.
-    Only the active contract returns data, so it must win even when an expired
-    contract is listed after it.
-    """
-    active = enabled(deepcopy(zaehlpunkt()))
-    expired = disabled(deepcopy(zaehlpunkt()))
-    expect_login(requests_mock)
-    expect_contracts(requests_mock, [
-        _contract("1000000001", active),
-        _contract("1000000002", expired),
-    ])
-
-    customer_id, zp, anlagetype = smartmeter().login().get_zaehlpunkt(active["zaehlpunktnummer"])
-
-    assert "1000000001" == customer_id
-    assert active["zaehlpunktnummer"] == zp
-    assert const.AnlagenType.CONSUMING == anlagetype
+def test_pick_zaehlwerk_selects_the_requested_zaehlpunkt():
+    response = [messwerte_response("AT2", values=[]), messwerte_response("AT1", values=[])]
+    assert pick_zaehlwerk(response, "AT1")["zaehlpunkt"] == "AT1"
 
 
-@pytest.mark.usefixtures("requests_mock")
-def test_get_zaehlpunkt_falls_back_to_last_match_when_none_active(requests_mock: Mocker):
-    """Without an active contract, keep returning the last match as before."""
-    first = disabled(deepcopy(zaehlpunkt()))
-    second = disabled(deepcopy(zaehlpunkt()))
-    expect_login(requests_mock)
-    expect_contracts(requests_mock, [
-        _contract("1000000001", first),
-        _contract("1000000002", second),
-    ])
+def test_pick_zaehlwerk_ignores_unsupported_obis_codes():
+    response = messwerte_response(obis_code="1-1:3.9.0", values=[messwerte_value(datetime(2024, 1, 1), 1000)])
+    assert pick_zaehlwerk(response, ZAEHLPUNKT) == {
+        "zaehlpunkt": ZAEHLPUNKT, "obisCode": None, "unitOfMeasurement": None, "messwerte": [],
+    }
 
-    customer_id, _, _ = smartmeter().login().get_zaehlpunkt(first["zaehlpunktnummer"])
 
-    assert "1000000002" == customer_id
+def test_pick_zaehlwerk_limits_the_search_to_supported_obis_codes():
+    response = [
+        messwerte_response(ZAEHLPUNKT, obis_code=ZAEHLWERK_METER_READING, values=[messwerte_value(datetime(2024, 1, 1), 12345)]),
+    ]
+    assert pick_zaehlwerk(response, ZAEHLPUNKT, obis_codes={ZAEHLWERK_METER_READING})["obisCode"] == ZAEHLWERK_METER_READING
+    assert pick_zaehlwerk(response, ZAEHLPUNKT, obis_codes={ZAEHLWERK_CONSUMPTION})["obisCode"] is None
+
+
+def test_pick_zaehlwerk_sorts_measured_values_chronologically():
+    late = messwerte_value(datetime(2024, 1, 2, 10, tzinfo=timezone.utc), 20)
+    early = messwerte_value(datetime(2024, 1, 1, 10, tzinfo=timezone.utc), 10)
+    normalized = pick_zaehlwerk(messwerte_response(values=[late, early]), ZAEHLPUNKT)
+    assert [wert["messwert"] for wert in normalized["messwerte"]] == [10, 20]
+
+
+def test_pick_zaehlwerk_falls_back_to_the_per_value_unit():
+    response = {
+        "zaehlpunkt": ZAEHLPUNKT,
+        "zaehlwerke": [{"obisCode": ZAEHLWERK_CONSUMPTION, "messwerte": [messwerte_value(datetime(2024, 1, 1), 1)]}],
+    }
+    assert pick_zaehlwerk(response, ZAEHLPUNKT)["unitOfMeasurement"] == "WH"
+
+
+def test_pick_zaehlwerk_returns_an_empty_result_for_empty_responses():
+    for response in ({}, [], None, "nope"):
+        assert pick_zaehlwerk(response, "AT1") == {
+            "zaehlpunkt": "AT1", "obisCode": None, "unitOfMeasurement": None, "messwerte": [],
+        }
+
+
+def test_latest_value_returns_the_newest_value():
+    messwerte = [
+        messwerte_value(datetime(2024, 1, 1, 10, tzinfo=timezone.utc), 10),
+        messwerte_value(datetime(2024, 1, 2, 10, tzinfo=timezone.utc), 20),
+    ]
+    assert latest_value(messwerte) == (20, "WH")
+
+
+def test_latest_value_skips_values_without_reading():
+    messwerte = [
+        messwerte_value(datetime(2024, 1, 1, 10, tzinfo=timezone.utc), 10),
+        {"zeitVon": "2024-01-02T10:00:00.000Z", "messwert": None},
+    ]
+    assert latest_value(messwerte) == (10, "WH")
+    assert latest_value([]) == (None, None)
+
+
+@pytest.mark.parametrize(("unit", "expected"), [
+    pytest.param("WH", 1e-3, id="watt hours"),
+    pytest.param("KWH", 1.0, id="kilowatt hours"),
+])
+def test_unit_factor_converts_to_kwh(unit, expected):
+    assert unit_factor(unit) == expected
+
+
+@pytest.mark.parametrize("unit", ["MWH", None, ""])
+def test_unit_factor_rejects_unknown_units(unit):
+    with pytest.raises(NotImplementedError):
+        unit_factor(unit)

@@ -19,58 +19,66 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter
 
 from .AsyncSmartmeter import AsyncSmartmeter
+from .api import WNAPIError
 from .api.constants import ValueType
-from .api.errors import SmartmeterError
-from .const import DOMAIN
+from .const import DEFAULT_FETCH_INTERVAL, DOMAIN
+from .utils import unit_factor
 
 _LOGGER = logging.getLogger(__name__)
 
-UNIT_FACTORS = {"WH": 1e-3, "KWH": 1.0}
-
-
-def _unit_factor(unit: Optional[str]) -> float:
-    if unit not in UNIT_FACTORS:
-        raise NotImplementedError(f'Unit "{unit}" is not yet implemented. Please report!')
-    return UNIT_FACTORS[unit]
-
 
 def _bucket_by_hour(values: list, factor: float, start: datetime) -> dict:
-    """Sum raw bewegungsdaten values into per-hour usage deltas."""
+    """Sum measured values into per-hour usage deltas."""
     dates = defaultdict(Decimal)
     last_ts = start
+    skipped = 0
     for value in values:
-        ts = dt_util.parse_datetime(value['zeitpunktVon'])
+        ts = dt_util.parse_datetime(str(value.get("zeitVon") or ""))
+        if ts is None:
+            _LOGGER.warning(f"Missing or malformed timestamp in historic data: {value}")
+            continue
+        if ts.tzinfo is None:
+            # The API normally sends UTC with an explicit offset; be defensive
+            # and treat naive timestamps as UTC so comparisons never mix zones.
+            ts = ts.replace(tzinfo=timezone.utc)
         if ts < last_ts:
-            # This should prevent any issues with ambiguous values though...
-            _LOGGER.warning(f"Timestamp from API ({ts}) is less than previously collected timestamp ({last_ts}), ignoring value!")
+            # The query window starts at whole days, so the values of the day
+            # that was imported last are returned again. Skipping them is
+            # expected, report once per batch instead of per quarter hour.
+            skipped += 1
             continue
         last_ts = ts
-        if value['wert'] is None:
+        reading = value.get("messwert", value.get("wert"))
+        if reading is None:
             # Usually this means that the measurement is not yet in the WSTW database.
             continue
-        reading = Decimal(value['wert'] * factor)
+        reading = Decimal(reading * factor)
         if ts.minute % 15 != 0 or ts.second != 0 or ts.microsecond != 0:
             _LOGGER.warning(f"Unexpected time detected in historic data: {value}")
         dates[ts.replace(minute=0)] += reading
-        if value['geschaetzt']:
-            _LOGGER.debug(f"Not seen that before: Estimated Value found for {ts}: {reading}")
+        if value.get("qualitaet") not in (None, "VAL"):
+            _LOGGER.debug(f"Not seen that before: Unverified value found for {ts}: {reading}")
+    if skipped:
+        _LOGGER.debug("Ignored %d values before the last collected timestamp %s", skipped, start)
     return dict(dates)
 
 
-def _bucket(bewegungsdaten: dict, start: datetime) -> dict:
-    factor = _unit_factor(bewegungsdaten['unitOfMeasurement'])
-    return _bucket_by_hour(bewegungsdaten.get('values') or [], factor, start)
+def _bucket(messwerte: dict, start: datetime) -> dict:
+    """Bucket the measured values of a normalized messwerte response by hour."""
+    factor = unit_factor(messwerte["unitOfMeasurement"])
+    return _bucket_by_hour(messwerte.get("messwerte") or [], factor, start)
 
 
 class Importer:
 
-    def __init__(self, hass: HomeAssistant, async_smartmeter: AsyncSmartmeter, zaehlpunkt: str, unit_of_measurement: str, granularity: ValueType = ValueType.QUARTER_HOUR):
+    def __init__(self, hass: HomeAssistant, async_smartmeter: AsyncSmartmeter, zaehlpunkt: str, unit_of_measurement: str, granularity: ValueType = ValueType.QUARTER_HOUR, fetch_interval_hours: float = DEFAULT_FETCH_INTERVAL):
         self.id = f'{DOMAIN}:{zaehlpunkt.lower()}'
         self.zaehlpunkt = zaehlpunkt
         self.granularity = granularity
         self.unit_of_measurement = unit_of_measurement
         self.hass = hass
         self.async_smartmeter = async_smartmeter
+        self.fetch_interval_hours = fetch_interval_hours
 
     def is_last_inserted_stat_valid(self, last_inserted_stat):
         return len(last_inserted_stat) == 1 and len(last_inserted_stat[self.id]) == 1 and \
@@ -95,17 +103,22 @@ class Importer:
                           last_inserted_stat,
                           type(last_inserted_stat[self.id][0]["end"]))
             return None
+        if start.tzinfo is None:
+            # HA stores timezone-aware datetimes; be defensive and treat naive
+            # ones as UTC so the comparison below never mixes zones.
+            start = start.replace(tzinfo=timezone.utc)
         _LOGGER.debug("New starting datetime: %s", start)
 
         # Extra check to not strain the API too much:
-        # If the last insert date is less than 24h away, simply exit here,
-        # because we will not get any data from the API
-        min_wait = timedelta(hours=24)
+        # If the last insert date is younger than the fetch interval, simply exit
+        # here, because we will not get any (new) data from the API.
+        min_wait = timedelta(hours=self.fetch_interval_hours)
         delta_t = datetime.now(timezone.utc).replace(microsecond=0) - start.replace(microsecond=0)
         if delta_t <= min_wait:
             _LOGGER.debug(
-                "Not querying the API, because last update is not older than 24 hours. Earliest update in %s" % (
-                        min_wait - delta_t))
+                "Not querying the API, because last update is not older than %s hours. "
+                "Earliest update in %s", self.fetch_interval_hours, min_wait - delta_t,
+            )
             return None
         return start, _sum
 
@@ -162,12 +175,8 @@ class Importer:
             _LOGGER.debug("Last inserted stat: %s", last_inserted_stat)
         except TimeoutError as e:
             _LOGGER.warning("Error retrieving data from smart meter api - Timeout: %s" % e)
-        except (RuntimeError, SmartmeterError) as e:
-            error_response = getattr(e, "error_response", None)
-            if error_response:
-                _LOGGER.warning("Error retrieving data from smart meter api - Error: %s; Response: %s", e, error_response)
-            else:
-                _LOGGER.warning("Error retrieving data from smart meter api - Error: %s", e)
+        except (RuntimeError, WNAPIError, NotImplementedError) as e:
+            _LOGGER.warning("Error retrieving data from smart meter api - Error: %s", e)
 
     def get_statistics_metadata(self):
         return StatisticMetaData(
@@ -189,14 +198,14 @@ class Importer:
         return await self._import_statistics(start=start, total_usage=total_usage)
 
     async def _fetch(self, start: datetime, end: datetime, granularity: ValueType) -> dict:
-        return await self.async_smartmeter.get_bewegungsdaten(self.zaehlpunkt, start, end, granularity)
+        return await self.async_smartmeter.get_messwerte(self.zaehlpunkt, start, end, granularity)
 
-    async def _get_bewegungsdaten(self, start: datetime, end: datetime) -> dict:
+    async def _get_messwerte(self, start: datetime, end: datetime) -> dict:
         """Fetch at the configured granularity, falling back to daily once if empty."""
         data = await self._fetch(start, end, self.granularity)
-        # WienerNetze often leaves the V002 quarter-hour feed empty (einheit: null)
-        # even when the meter is opted into 15-min values; daily (V001) still works.
-        if self.granularity != ValueType.DAY and data.get('unitOfMeasurement') is None:
+        # The quarter-hour feed can be empty even though the meter is registered,
+        # while the daily values are still available.
+        if self.granularity != ValueType.DAY and data["unitOfMeasurement"] is None:
             _LOGGER.info("No %s data for %s; falling back to daily granularity",
                          self.granularity.value, self.zaehlpunkt)
             return await self._fetch(start, end, ValueType.DAY)
@@ -211,13 +220,13 @@ class Importer:
         both and let quarter-hour win wherever it actually reports a value.
         """
         daily = await self._fetch(start, end, ValueType.DAY)
-        if daily.get('unitOfMeasurement') is None:
+        if daily["unitOfMeasurement"] is None:
             _LOGGER.warning("Unit of measurement is None! Aborting import...")
             return {}
         dates = _bucket(daily, start)
 
         quarter_hour = await self._fetch(start, end, ValueType.QUARTER_HOUR)
-        if quarter_hour.get('unitOfMeasurement') is None:
+        if quarter_hour["unitOfMeasurement"] is None:
             return dates
         return {**dates, **_bucket(quarter_hour, start)}
 
@@ -225,12 +234,12 @@ class Importer:
         if recover_quarter_hour and self.granularity == ValueType.QUARTER_HOUR:
             return await self._collect_with_daily_floor(start, end)
 
-        bewegungsdaten = await self._get_bewegungsdaten(start, end)
-        _LOGGER.debug(f"Mapped historical data: {bewegungsdaten}")
-        if bewegungsdaten['unitOfMeasurement'] is None:
+        messwerte = await self._get_messwerte(start, end)
+        _LOGGER.debug(f"Mapped historical data: {messwerte}")
+        if messwerte["unitOfMeasurement"] is None:
             _LOGGER.warning("Unit of measurement is None! Aborting import...")
             return {}
-        return _bucket(bewegungsdaten, start)
+        return _bucket(messwerte, start)
 
     async def _import_statistics(self, start: datetime = None, end: datetime = None, total_usage: Decimal = Decimal(0),
                                  recover_quarter_hour: bool = False) -> Optional[Decimal]:
@@ -249,7 +258,7 @@ class Importer:
 
         dates = await self._collect_dates(start, end, recover_quarter_hour)
         if not dates or sum(dates.values()) == 0:
-            _LOGGER.debug(f"Batch of data starting at {start} does not contain any bewegungsdaten. Seems there is nothing to import, yet.")
+            _LOGGER.debug(f"Batch of data starting at {start} does not contain any values. Seems there is nothing to import, yet.")
             return None
 
         statistics = []

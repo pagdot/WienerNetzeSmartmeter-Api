@@ -1,0 +1,34 @@
+{
+  "config": {
+    "error": {
+      "auth": "Client ID, client secret or API key is invalid",
+      "connection_error": "Unable to reach the Wiener Netze Smart Meter API",
+      "no_zaehlpunkte": "No zaehlpunkt is registered for these credentials",
+      "unknown": "Unexpected error while contacting the Wiener Netze Smart Meter API"
+    },
+    "flow_title": "Wiener Netze Smartmeter",
+    "step": {
+      "user": {
+        "title": "Wiener Netze Smart Meter API",
+        "description": "Enter the API credentials of the Wiener Netze Smart Meter API. The client ID and client secret are listed in the settings of the Smart Meter-Business portal, the API key in your application at the developer portal of the Wiener Stadtwerke.",
+        "data": {
+          "client_id": "Client ID",
+          "client_secret": "Client secret",
+          "api_key": "API key",
+          "fetch_interval": "Fetch interval (hours)"
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Wiener Netze Smartmeter",
+        "description": "How often the integration fetches new data for the sensor and the energy dashboard.",
+        "data": {
+          "fetch_interval": "Fetch interval (hours)"
+        }
+      }
+    }
+  }
+}

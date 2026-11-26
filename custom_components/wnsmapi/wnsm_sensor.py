@@ -1,5 +1,5 @@
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from homeassistant.components.sensor import (
@@ -12,9 +12,9 @@ from homeassistant.const import UnitOfEnergy
 from homeassistant.util import slugify
 
 from .AsyncSmartmeter import AsyncSmartmeter
-from .api import Smartmeter
+from .api import WNAPIError
 from .api.constants import ValueType
-from .api.errors import SmartmeterError
+from .const import CONF_FETCH_INTERVAL, DEFAULT_FETCH_INTERVAL
 from .importer import Importer
 from .utils import before, today
 
@@ -30,11 +30,13 @@ class WNSMSensor(SensorEntity):
     def _icon(self) -> str:
         return "mdi:flash"
 
-    def __init__(self, username: str, password: str, zaehlpunkt: str) -> None:
+    def __init__(self, credentials: dict, zaehlpunkt: str, client_options: dict = None) -> None:
         super().__init__()
-        self.username = username
-        self.password = password
+        self.credentials = credentials
         self.zaehlpunkt = zaehlpunkt
+        # Not called 'options': Home Assistant uses 'options' for the possible
+        # values of an enum sensor and refuses any other device class.
+        self.client_options = client_options
 
         self._attr_native_value: int | float | None = 0
         self._attr_extra_state_attributes = {}
@@ -48,6 +50,11 @@ class WNSMSensor(SensorEntity):
         self._name: str = zaehlpunkt
         self._available: bool = True
         self._updatets: str | None = None
+        self.fetch_interval_hours = float((client_options or {}).get(CONF_FETCH_INTERVAL, DEFAULT_FETCH_INTERVAL))
+        # Per-entity scan interval, so a user configured fetch interval (changed
+        # via the options flow, which reloads the entry) applies to the sensor
+        # state and to the energy dashboard import alike.
+        self._attr_update_interval = timedelta(hours=self.fetch_interval_hours)
 
     @property
     def get_state(self) -> Optional[str]:
@@ -68,7 +75,7 @@ class WNSMSensor(SensorEntity):
 
     @property
     def unique_id(self) -> str:
-        """Return the unique ID of the sensor."""
+        """Return the unique ID of the entity."""
         return self.zaehlpunkt
 
     @property
@@ -84,19 +91,30 @@ class WNSMSensor(SensorEntity):
         update sensor
         """
         try:
-            smartmeter = Smartmeter(username=self.username, password=self.password)
-            async_smartmeter = AsyncSmartmeter(self.hass, smartmeter)
+            async_smartmeter = AsyncSmartmeter(self.hass, self.credentials, self.client_options)
             await async_smartmeter.login()
             zaehlpunkt_response = await async_smartmeter.get_zaehlpunkt(self.zaehlpunkt)
             self._attr_extra_state_attributes = zaehlpunkt_response
 
             if async_smartmeter.is_active(zaehlpunkt_response):
-                # Since the update is not exactly at midnight, both yesterday and the day before are tried to make sure a meter reading is returned
-                reading_dates = [before(today(), 1), before(today(), 2)]
-                for reading_date in reading_dates:
-                    meter_reading = await async_smartmeter.get_meter_reading_from_historic_data(self.zaehlpunkt, reading_date, datetime.now())
-                    self._attr_native_value = meter_reading
-                importer = Importer(self.hass, async_smartmeter, self.zaehlpunkt, self.unit_of_measurement, self.granularity())
+                # Since the update is not exactly at midnight, both yesterday and the day before are tried
+                # to make sure a meter reading is returned
+                meter_reading = None
+                for reading_date in [before(today(), 1), before(today(), 2)]:
+                    reading = await async_smartmeter.get_meter_reading(
+                        self.zaehlpunkt, reading_date, datetime.now()
+                    )
+                    if reading is not None:
+                        meter_reading = reading
+                self._attr_native_value = meter_reading
+                importer = Importer(
+                    self.hass,
+                    async_smartmeter,
+                    self.zaehlpunkt,
+                    self.unit_of_measurement,
+                    self.granularity(),
+                    self.fetch_interval_hours,
+                )
                 await importer.async_import()
             self._available = True
             self._updatets = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
@@ -104,7 +122,7 @@ class WNSMSensor(SensorEntity):
             self._available = False
             _LOGGER.warning(
                 "Error retrieving data from smart meter api - Timeout: %s" % e)
-        except (RuntimeError, SmartmeterError) as e:
+        except (RuntimeError, WNAPIError, ValueError, NotImplementedError) as e:
             self._available = False
             _LOGGER.exception(
                 "Error retrieving data from smart meter api - Error: %s" % e)

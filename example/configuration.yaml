@@ -1,14 +1,16 @@
-# Example configuration.yaml entry
 sensor:
-  - platform:  wnsm
-    username:  !secret vsm_username
-    password:  !secret vsm_password
-    device_id: !secret vsm_zaehlpunkt_1
-  - platform: wnsm
-    username: !secret vsm_username
-    password: !secret vsm_password
-    device_id: !secret vsm_zaehlpunkt_2
-  - platform: wnsm
-    username: !secret vsm_username
-    password: !secret vsm_password
-    device_id: !secret vsm_zaehlpunkt_3
+  - platform: wnsmapi
+    client_id: !secret wnsmapi_client_id
+    client_secret: !secret wnsmapi_client_secret
+    api_key: !secret wnsmapi_api_key
+    # Optional. Defaults to all zaehlpunkte registered in your profile.
+    zaehlpunkte:
+      - AT0740000000000000000000000
+    # How often (in hours) to fetch new data for the sensor and the energy
+    # dashboard. Optional, defaults to 3.
+    fetch_interval: 3
+    # Optional tuning of the API client (defaults shown here)
+    max_retries: 3
+    retry_delay: 5
+    timeout: 10
+    chunk_days: 30

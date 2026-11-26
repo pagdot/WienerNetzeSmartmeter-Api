@@ -12,7 +12,7 @@ def update_manifest():
             version = sys.argv[index + 1]
 
     with open(
-        f"{os.getcwd()}/custom_components/wnsm/manifest.json", encoding="utf-8"
+        f"{os.getcwd()}/custom_components/wnsmapi/manifest.json", encoding="utf-8"
     ) as manifestfile:
         manifest = json.load(manifestfile)
 
@@ -25,7 +25,7 @@ def update_manifest():
     )
 
     with open(
-        f"{os.getcwd()}/custom_components/wnsm/manifest.json", "w", encoding="utf-8"
+        f"{os.getcwd()}/custom_components/wnsmapi/manifest.json", "w", encoding="utf-8"
     ) as manifestfile:
         manifestfile.write(json.dumps(ordered, indent=4) + "\n")
 

@@ -12,8 +12,8 @@ _LOGGER = logging.getLogger(__name__)
 @deprecated("Remove this sensor from your configuration.")
 class StatisticsSensor(WNSMSensor, SensorEntity):
 
-    def __init__(self, username: str, password: str, zaehlpunkt: str) -> None:
-        super().__init__(username, password, zaehlpunkt)
+    def __init__(self, credentials: dict, zaehlpunkt: str, client_options: dict = None) -> None:
+        super().__init__(credentials, zaehlpunkt, client_options)
         self._attr_state_class = SensorStateClass.MEASUREMENT
         self._attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
 
