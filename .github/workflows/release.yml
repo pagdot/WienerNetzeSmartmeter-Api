@@ -31,6 +31,8 @@ jobs:
           zip wnsmapi.zip -r ./
       - name: Upload zip to release
         uses: svenstaro/upload-release-action@v2
+        permissions:
+          contents: write
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
           file: ${{ github.workspace }}/custom_components/wnsmapi/wnsmapi.zip
