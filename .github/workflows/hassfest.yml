@@ -8,7 +8,7 @@ on:
 
 jobs:
   validate:
-    if: github.repository_owner == 'DarwinsBuddy'
+    if: github.repository_owner == 'pagdot'
     runs-on: "ubuntu-latest"
     steps:
         - uses: "actions/checkout@v4"

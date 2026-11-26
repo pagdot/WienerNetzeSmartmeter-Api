@@ -8,9 +8,9 @@
     "dependencies": [
         "recorder"
     ],
-    "documentation": "https://github.com/pagdot/WienerNetzeSmartmeter",
+    "documentation": "https://github.com/pagdot/WienerNetzeSmartmeter-Api",
     "iot_class": "calculated",
-    "issue_tracker": "https://github.com/pagdot/WienerNetzeSmartmeter/issues",
+    "issue_tracker": "https://github.com/pagdot/WienerNetzeSmartmeter-Api/issues",
     "requirements": [
         "wiener-netze-smart-meter-api"
     ],
